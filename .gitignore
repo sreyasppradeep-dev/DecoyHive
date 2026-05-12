@@ -7,3 +7,4 @@ logs/
 .ropeproject
 ids_config/
 snort_config/
+settings.json
