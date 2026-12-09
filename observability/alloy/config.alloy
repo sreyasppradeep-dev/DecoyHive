@@ -1,0 +1,140 @@
+// Grafana Alloy configuration for DecoyHive logs & OTLP traces
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// 1. Analyzer logs (honeypot.log - JSON + legacy plain text)
+local.file_match "analyzer_logs" {
+  path_targets = [{
+    __path__ = "/var/log/decoyhive/analyzer/*.log",
+    job      = "decoyhive-analyzer",
+    service  = "decoyhive-analyzer",
+  }]
+}
+
+loki.source.file "analyzer_logs" {
+  targets    = local.file_match.analyzer_logs.targets
+  forward_to = [loki.process.decoyhive_json.receiver]
+}
+
+// 2. IDS & Network Switcher logs
+local.file_match "ids_logs" {
+  path_targets = [{
+    __path__ = "/var/log/decoyhive/generator/*.log",
+    job      = "decoyhive-ids",
+    service  = "decoyhive-ids",
+  }]
+}
+
+loki.source.file "ids_logs" {
+  targets    = local.file_match.ids_logs.targets
+  forward_to = [loki.process.decoyhive_json.receiver]
+}
+
+loki.process "decoyhive_json" {
+  stage.json {
+    expressions = {
+      level    = "level",
+      logger   = "logger",
+      trace_id = "trace_id",
+      event    = "event",
+    }
+  }
+  stage.labels {
+    values = {
+      level  = "",
+      logger = "",
+      event  = "",
+    }
+  }
+  stage.structured_metadata {
+    values = {
+      trace_id = "",
+    }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+// 3. Snort IDS fast alert file
+local.file_match "snort_alerts" {
+  path_targets = [{
+    __path__ = "/var/log/decoyhive/snort/alert*",
+    job      = "snort-ids",
+    service  = "snort",
+  }]
+}
+
+loki.source.file "snort_alerts" {
+  targets    = local.file_match.snort_alerts.targets
+  forward_to = [loki.process.snort_alerts.receiver]
+}
+
+loki.process "snort_alerts" {
+  stage.regex {
+    expression = "\\[\\*\\*\\]\\s+(?:\\[\\d+:(?P<sid>\\d+):\\d+\\]\\s+)?(?P<signature>[^\\[]+?)\\s+\\[\\*\\*\\].*?(?P<src_ip>\\d+\\.\\d+\\.\\d+\\.\\d+)(?::\\d+)?\\s+->\\s+(?P<dst_ip>\\d+\\.\\d+\\.\\d+\\.\\d+)"
+  }
+  stage.labels {
+    values = {
+      sid = "",
+    }
+  }
+  stage.structured_metadata {
+    values = {
+      signature = "",
+      src_ip    = "",
+      dst_ip    = "",
+    }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+// 4. Docker container logs (Snort container, observability containers, etc.)
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "docker_logs" {
+  targets = discovery.docker.containers.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.docker_logs.output
+  forward_to = [loki.write.local.receiver]
+}
+
+// 5. OTLP trace receiver forwarding to Grafana Tempo
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}
