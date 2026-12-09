@@ -9,6 +9,7 @@ export default function Generator() {
   const [selectedIface, setSelectedIface] = useState('');
   const [status, setStatus] = useState<GeneratorStatus | null>(null);
   const [vagrantOutput, setVagrantOutput] = useState<string | null>(null);
+  const [dockerOutput, setDockerOutput] = useState<string | null>(null);
   const [idsRulesOutput, setIdsRulesOutput] = useState<string | null>(null);
   const [idsComposeOutput, setIdsComposeOutput] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -41,6 +42,9 @@ export default function Generator() {
       setStatus(statusRes.value);
       if (statusRes.value.vagrantfile_preview) {
         setVagrantOutput(statusRes.value.vagrantfile_preview);
+      }
+      if (statusRes.value.docker_honeypot_preview) {
+        setDockerOutput(statusRes.value.docker_honeypot_preview);
       }
       if (statusRes.value.snort_rules_preview) {
         setIdsRulesOutput(statusRes.value.snort_rules_preview);
@@ -79,6 +83,22 @@ export default function Generator() {
     }
   };
 
+  const handleGenerateDocker = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.generateDocker(selectedProfile);
+      setDockerOutput(`${res.docker_compose_preview}\n# Dockerfile\n${res.dockerfile_preview}`);
+      setNotice(`Generated Docker honeypot mimicking ${res.distro} (${res.base_image}).`);
+      await loadInitial();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Docker honeypot generation failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleGenerateIds = async () => {
     if (!selectedIface) {
       setError('Select a network interface with an IPv4 address.');
@@ -100,13 +120,42 @@ export default function Generator() {
     }
   };
 
+  const handleStartIds = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.startIds(selectedIface || undefined);
+      setNotice(`Started Snort IDS container on ${res.interface} (${res.ip_address}).`);
+      await loadInitial();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to start Snort IDS');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStopIds = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.stopIds();
+      setNotice('Stopped Snort IDS container.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to stop Snort IDS');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h1>Decoy & Snort IDS Generator</h1>
           <p className="page-subtitle">
-            Generate spoofed Vagrant VM configs and Snort IDS rules from your captured system profiles.
+            Generate multi-OS Vagrant VMs, lightweight Docker honeypots, and Snort IDS rules from your captured system profiles.
           </p>
         </div>
       </div>
@@ -116,7 +165,7 @@ export default function Generator() {
 
       <div className="grid-2">
         <section className="card">
-          <h2 className="section-title">Vagrant Honeypot VM</h2>
+          <h2 className="section-title">Vagrant Honeypot VM (Linux / BSD / Windows Guests)</h2>
           <div className="form-row">
             <label htmlFor="vagrant-profile">Source Profile:</label>
             <select
@@ -142,36 +191,55 @@ export default function Generator() {
         </section>
 
         <section className="card">
-          <h2 className="section-title">Snort IDS Configuration</h2>
+          <h2 className="section-title">Docker Honeypot (Cross-Platform Host)</h2>
           <div className="form-row">
-            <label htmlFor="ids-iface">Interface:</label>
-            <select
-              id="ids-iface"
-              value={selectedIface}
-              onChange={(e) => setSelectedIface(e.target.value)}
-            >
-              {interfaces.map((iface) => (
-                <option key={iface.name} value={iface.name}>
-                  {iface.name} ({iface.ipv4})
-                </option>
-              ))}
-            </select>
-            <button className="btn btn-primary" onClick={() => void handleGenerateIds()} disabled={busy}>
-              Generate Snort Config
+            <button className="btn btn-primary" onClick={() => void handleGenerateDocker()} disabled={busy}>
+              Generate Docker Honeypot
             </button>
           </div>
           <p className="kpi-meta" style={{ marginBottom: '0.65rem' }}>
-            Rules path: <code>{status?.snort_rules_path ?? 'backend/generator/snort_config/local.rules'}</code>
+            Compose path: <code>{status?.docker_honeypot_path ?? 'backend/generator/docker_honeypot/docker-compose.honeypot.yml'}</code>
           </p>
-          <pre className="code-block">{idsRulesOutput ?? 'No Snort rules generated yet.'}</pre>
-          {idsComposeOutput && (
-            <div style={{ marginTop: '0.85rem' }}>
-              <h3 className="card-title">Generated docker-compose.yml</h3>
-              <pre className="code-block">{idsComposeOutput}</pre>
-            </div>
-          )}
+          <pre className="code-block">{dockerOutput ?? 'No Docker honeypot manifest generated yet.'}</pre>
         </section>
       </div>
+
+      <section className="card">
+        <h2 className="section-title">Snort IDS Configuration & Lifecycle</h2>
+        <div className="form-row">
+          <label htmlFor="ids-iface">Interface:</label>
+          <select
+            id="ids-iface"
+            value={selectedIface}
+            onChange={(e) => setSelectedIface(e.target.value)}
+          >
+            {interfaces.map((iface) => (
+              <option key={iface.name} value={iface.name}>
+                {iface.name} ({iface.ipv4})
+              </option>
+            ))}
+          </select>
+          <button className="btn btn-primary" onClick={() => void handleGenerateIds()} disabled={busy}>
+            Generate Snort Config
+          </button>
+          <button className="btn" onClick={() => void handleStartIds()} disabled={busy}>
+            Start Snort IDS
+          </button>
+          <button className="btn btn-danger" onClick={() => void handleStopIds()} disabled={busy}>
+            Stop Snort IDS
+          </button>
+        </div>
+        <p className="kpi-meta" style={{ marginBottom: '0.65rem' }}>
+          Rules path: <code>{status?.snort_rules_path ?? 'backend/generator/snort_config/local.rules'}</code>
+        </p>
+        <pre className="code-block">{idsRulesOutput ?? 'No Snort rules generated yet.'}</pre>
+        {idsComposeOutput && (
+          <div style={{ marginTop: '0.85rem' }}>
+            <h3 className="card-title">Generated docker-compose.yml</h3>
+            <pre className="code-block">{idsComposeOutput}</pre>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

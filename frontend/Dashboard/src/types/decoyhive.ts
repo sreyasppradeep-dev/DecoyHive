@@ -116,9 +116,31 @@ export interface GeneratorStatus {
   vagrantfile_exists: boolean;
   vagrantfile_path: string;
   vagrantfile_preview: string | null;
+  docker_honeypot_exists: boolean;
+  docker_honeypot_path: string;
+  docker_honeypot_preview: string | null;
   snort_rules_exists: boolean;
   snort_rules_path: string;
   snort_rules_preview: string | null;
   ids_compose_exists: boolean;
   ids_compose_path: string;
+}
+
+export interface LifecycleStatus {
+  host_os: string;
+  firewall_driver: string;
+  api_key_required: boolean;
+  frontend_dist_ready: boolean;
+  tools: {
+    docker: boolean;
+    vagrant: boolean;
+    virtualbox: boolean;
+  };
+  observability: {
+    running_services: string[];
+    healthy: boolean;
+  };
+  docker_honeypot: string;
+  vagrant_vm: string;
+  snort_ids: string;
 }

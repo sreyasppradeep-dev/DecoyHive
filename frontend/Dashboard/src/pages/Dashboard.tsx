@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
-import type { GeneratorStatus, SnortAlert, SystemProfile } from '../types/decoyhive';
+import type { GeneratorStatus, LifecycleStatus, SnortAlert, SystemProfile } from '../types/decoyhive';
 
 const GRAFANA_URL = import.meta.env.VITE_GRAFANA_URL ?? 'http://localhost:3000';
 
@@ -13,6 +13,8 @@ export default function Dashboard() {
   const [uniqueAttackers, setUniqueAttackers] = useState<string[]>([]);
   const [activeRedirects, setActiveRedirects] = useState<string[]>([]);
   const [genStatus, setGenStatus] = useState<GeneratorStatus | null>(null);
+  const [lifecycle, setLifecycle] = useState<LifecycleStatus | null>(null);
+  const [deployMode, setDeployMode] = useState<'auto' | 'docker' | 'vagrant'>('auto');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -24,13 +26,14 @@ export default function Dashboard() {
       return { ok: false as const };
     }
 
-    const [profileRes, alertsRes, statusRes] = await Promise.allSettled([
+    const [profileRes, alertsRes, statusRes, lifecycleRes] = await Promise.allSettled([
       api.getLatestProfile(),
       api.getAlerts(10),
       api.getGeneratorStatus(),
+      api.getLifecycleStatus(),
     ]);
 
-    return { ok: true as const, profileRes, alertsRes, statusRes };
+    return { ok: true as const, profileRes, alertsRes, statusRes, lifecycleRes };
   }, []);
 
   const applyDashboardData = useCallback((result: Awaited<ReturnType<typeof fetchDashboardData>>) => {
@@ -54,6 +57,9 @@ export default function Dashboard() {
     }
     if (result.statusRes.status === 'fulfilled') {
       setGenStatus(result.statusRes.value);
+    }
+    if (result.lifecycleRes.status === 'fulfilled') {
+      setLifecycle(result.lifecycleRes.value);
     }
   }, []);
 
@@ -87,6 +93,36 @@ export default function Dashboard() {
     }
   };
 
+  const handleDeploy = async () => {
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await api.deployDecoy(deployMode);
+      setNotice(`Deployed decoy in ${res.decoy.mode} mode.`);
+      await loadData();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Deployment failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await api.stopDecoy('all');
+      setNotice(`Stopped: ${res.stopped.length > 0 ? res.stopped.join(', ') : 'no running decoys'}.`);
+      await loadData();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Stop failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const servicesCount = profile?.services?.length ?? 0;
   const osLabel = profile?.os?.detected_distro || profile?.os?.os || 'Unknown';
   const cpuCores = profile?.hardware?.cpu?.cores ?? '—';
@@ -98,7 +134,7 @@ export default function Dashboard() {
         <div>
           <h1>Security & Telemetry Overview</h1>
           <p className="page-subtitle">
-            Control plane for DecoyHive system profiling, honeypot configs, and Grafana/Loki/Prometheus telemetry.
+            Unified control plane for multi-OS decoy deployment, Snort IDS, and Grafana/Loki/Prometheus telemetry.
           </p>
         </div>
         <div className="form-row" style={{ marginBottom: 0 }}>
@@ -106,7 +142,7 @@ export default function Dashboard() {
             Refresh
           </button>
           <button className="btn btn-primary" onClick={() => void handleRunScan()} disabled={busy}>
-            {busy ? 'Scanning...' : 'Run System Scan'}
+            {busy ? 'Working...' : 'Run System Scan'}
           </button>
           <a className="btn" href={`${GRAFANA_URL}/d/decoyhive-overview`} target="_blank" rel="noreferrer">
             Open Grafana ↗
@@ -119,48 +155,86 @@ export default function Dashboard() {
 
       <div className="kpi-grid">
         <div className="card">
-          <div className="card-title">API & Telemetry</div>
+          <div className="card-title">API & Platform</div>
           <div className="kpi-value">
             <span className={`badge ${apiStatus === 'ok' ? 'badge-ok' : apiStatus === 'down' ? 'badge-danger' : 'badge-warn'}`}>
               {apiStatus === 'ok' ? 'Healthy' : apiStatus === 'down' ? 'Offline' : 'Checking'}
             </span>
           </div>
-          <div className="kpi-meta">Prometheus scrape: /metrics</div>
+          <div className="kpi-meta">
+            Host: {lifecycle?.host_os ?? '—'} ({lifecycle?.firewall_driver ?? '—'})
+          </div>
         </div>
 
         <div className="card">
-          <div className="card-title">Detected Services</div>
-          <div className="kpi-value">{servicesCount}</div>
-          <div className="kpi-meta">Host OS: {osLabel}</div>
+          <div className="card-title">Decoy Runtime</div>
+          <div className="kpi-value" style={{ fontSize: '1.15rem' }}>
+            Docker: {lifecycle?.docker_honeypot ?? '—'}
+          </div>
+          <div className="kpi-meta">Vagrant VM: {lifecycle?.vagrant_vm ?? '—'}</div>
         </div>
 
         <div className="card">
           <div className="card-title">Snort Alerts</div>
           <div className="kpi-value">{totalAlerts}</div>
-          <div className="kpi-meta">Unique attackers: {uniqueAttackers.length}</div>
+          <div className="kpi-meta">
+            IDS: {lifecycle?.snort_ids ?? '—'} • Attackers: {uniqueAttackers.length}
+          </div>
         </div>
 
         <div className="card">
-          <div className="card-title">Active Redirects</div>
-          <div className="kpi-value">{activeRedirects.length}</div>
+          <div className="card-title">Detected Services</div>
+          <div className="kpi-value">{servicesCount}</div>
           <div className="kpi-meta">
-            Vagrantfile: {genStatus?.vagrantfile_exists ? 'Ready' : 'Not generated'}
+            Guest OS: {osLabel} • Redirects: {activeRedirects.length}
           </div>
         </div>
 
         <div className="card">
           <div className="card-title">Host Resources</div>
           <div className="kpi-value">{cpuCores} Cores</div>
-          <div className="kpi-meta">Memory: {memTotal}</div>
+          <div className="kpi-meta">
+            RAM: {memTotal} • Vagrantfile: {genStatus?.vagrantfile_exists ? 'Ready' : 'None'}
+          </div>
         </div>
       </div>
+
+      <section className="card" style={{ marginBottom: '1.5rem' }}>
+        <div className="page-header" style={{ marginBottom: '0.65rem' }}>
+          <div>
+            <h2 className="section-title" style={{ margin: 0 }}>One-Click Decoy Lifecycle</h2>
+            <p className="page-subtitle">
+              Choose <strong>auto</strong> (Docker for Linux/macOS containers, Vagrant for Windows/BSD VMs) or force a specific driver.
+            </p>
+          </div>
+          <div className="form-row" style={{ marginBottom: 0 }}>
+            <select
+              aria-label="Decoy deployment mode"
+              value={deployMode}
+              onChange={(e) => setDeployMode(e.target.value as 'auto' | 'docker' | 'vagrant')}
+            >
+              <option value="auto">Auto (OS-Aware)</option>
+              <option value="docker">Docker Honeypot</option>
+              <option value="vagrant">Vagrant VM (VirtualBox)</option>
+            </select>
+            <button className="btn btn-primary" onClick={() => void handleDeploy()} disabled={busy}>
+              Deploy Decoy
+            </button>
+            <button className="btn btn-danger" onClick={() => void handleStop()} disabled={busy}>
+              Stop Decoys
+            </button>
+          </div>
+        </div>
+      </section>
 
       <div className="grid-2">
         <section className="card">
           <h2 className="section-title">Provisioned Grafana Dashboards</h2>
           <p className="page-subtitle" style={{ marginBottom: '0.85rem' }}>
-            Metrics (Prometheus), logs (Loki + Alloy), and traces (Tempo + OpenTelemetry) are provisioned as code in{' '}
-            <code>observability/grafana/provisioning/</code>.
+            Observability stack status:{' '}
+            <span className={`badge ${lifecycle?.observability.healthy ? 'badge-ok' : 'badge-warn'}`}>
+              {lifecycle?.observability.healthy ? 'All Healthy' : `${lifecycle?.observability.running_services.length ?? 0}/4 Active`}
+            </span>
           </p>
           <div className="table-wrap">
             <table>
