@@ -57,6 +57,30 @@ DecoyHive/
 
 ---
 
+## Quick Start (One-Command Automated Launcher)
+
+DecoyHive includes a cross-platform orchestrator ([`scripts/decoyhive.py`](file:///mnt/toshiba-hdd/dev/personal/DecoyHive/scripts/decoyhive.py)) that builds the UI if needed, starts the observability stack, ensures a host profile exists, deploys a Docker or Vagrant decoy, and serves **both** the React Control Plane and FastAPI backend on `http://localhost:8000`:
+
+- **Linux / macOS:**
+  ```sh
+  ./scripts/up.sh --mode auto
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  .\scripts\up.ps1 --mode auto
+  ```
+  *(In `docker` mode, any host port already bound by a local service or reserved control-plane port is automatically mapped to an available offset port such as `10000+port`, while keeping the authentic port inside the container.)*
+- **With Snort IDS & traffic redirection enabled (Linux):**
+  ```sh
+  sudo backend/.venv/bin/python scripts/decoyhive.py up --mode vagrant --with-ids --with-redirect
+  ```
+- **Stop everything:**
+  ```sh
+  backend/.venv/bin/python scripts/decoyhive.py down --all
+  ```
+
+---
+
 ## Step-by-Step Setup
 
 ### 1. Create the Python Virtual Environment
