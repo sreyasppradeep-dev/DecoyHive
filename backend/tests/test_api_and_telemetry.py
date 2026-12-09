@@ -197,3 +197,113 @@ def test_json_log_formatter() -> None:
     parsed = json.loads(formatter.format(record))
     assert parsed["level"] == "INFO"
     assert parsed["message"] == "hello"
+
+
+def test_extract_honeypot_ip_from_brief_output() -> None:
+    sample = (
+        "lo               UNKNOWN        127.0.0.1/8 \n"
+        "eth0             UP             10.0.2.15/24 metric 1024 \n"
+        "eth1             UP             192.168.56.3/24 metric 1024 \n"
+    )
+    assert network_switcher._extract_ip_from_brief_output(sample) == "192.168.56.3"
+    alt_sample = (
+        "lo               UNKNOWN        127.0.0.1/8 \n"
+        "enp0s3           UP             10.0.2.15/24 \n"
+        "enp0s8           UP             192.168.56.10/24 \n"
+    )
+    assert network_switcher._extract_ip_from_brief_output(alt_sample) == "192.168.56.10"
+
+
+def test_cross_platform_os_and_hw_info(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import platform
+    import psutil
+    from backend.analyzer.utils import hw_info, os_info
+
+    release_file = tmp_path / "os-release"
+    release_file.write_text('NAME="Debian GNU/Linux"\nID=debian\n', encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "release", lambda: "6.8.0")
+    assert os_info.get_os_info(release_file)["detected_distro"] == "debian"
+
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    assert os_info.get_os_info()["detected_distro"] == "macos"
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "release", lambda: "11")
+    assert os_info.get_os_info()["detected_distro"] == "windows 11"
+
+    monkeypatch.setattr(psutil, "cpu_freq", lambda: None)
+    info = hw_info.get_hardware_info()
+    assert info["cpu"]["frequency"] == "N/A"
+
+
+def test_docker_honeypot_and_firewall_drivers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.generator import docker_gen, firewall
+
+    monkeypatch.setattr(docker_gen, "_is_host_port_free", lambda p: p != 1716)
+    sample = json.dumps(
+        {
+            "os": {"detected_distro": "ubuntu"},
+            "services": [
+                {"port": 22, "service": "ssh"},
+                {"port": 8000, "service": "http-alt"},
+                {"port": 1716, "service": "xmsg"},
+                {"port": 9001, "service": "custom"},
+            ],
+        }
+    )
+    out = docker_gen.generate_docker_honeypot(sample, output_dir=tmp_path / "docker_hp")
+    assert out["base_image"] == "ubuntu:24.04"
+    compose_text = out["docker_compose_preview"]
+    assert '"10022:22"' in compose_text
+    assert '"18000:8000"' in compose_text
+    assert '"11716:1716"' in compose_text
+    assert '"9001:9001"' in compose_text
+
+    assert firewall.get_firewall_driver(dry_run=True).name == "dry-run"
+    assert firewall.LinuxIptablesDriver().build_redirect_commands("1.2.3.4", "10.0.0.2")[0][0] == "sudo"
+    assert "pfctl" in firewall.MacOSPfDriver().build_redirect_commands("1.2.3.4", "10.0.0.2")[0][-1]
+    assert firewall.WindowsNetshDriver().build_redirect_commands("1.2.3.4", "10.0.0.2", [22])[0][0] == "netsh"
+
+
+def test_lifecycle_endpoints_and_api_key_guard(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import orchestrator
+    from backend.api.routes import generator as gen_route
+
+    docker_dir = tmp_path / "docker_honeypot"
+    monkeypatch.setattr(gen_route, "DEFAULT_DOCKER_DIR", docker_dir)
+    monkeypatch.setattr(orchestrator, "DEFAULT_DOCKER_DIR", docker_dir)
+
+    gen_docker = client.post("/api/generate/docker", json={"profile_id": "config"})
+    assert gen_docker.status_code == 200
+    assert gen_docker.json()["distro"] == "ubuntu"
+
+    status = client.get("/api/lifecycle/status")
+    assert status.status_code == 200
+    assert "host_os" in status.json()
+
+    monkeypatch.setenv("DECOYHIVE_API_KEY", "secret-token")
+    denied = client.post("/api/lifecycle/deploy", json={"mode": "docker", "execute": False})
+    assert denied.status_code == 401
+
+    allowed = client.post(
+        "/api/lifecycle/deploy",
+        headers={"X-API-Key": "secret-token"},
+        json={"mode": "docker", "execute": False},
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["decoy"]["mode"] == "docker"
+
+
+def test_spa_serving_fallback(client: TestClient) -> None:
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    assert "DecoyHive Control Plane" in root_res.text
+
+    spa_res = client.get("/analysis")
+    assert spa_res.status_code == 200
+    assert "DecoyHive Control Plane" in spa_res.text
+
+    missing_api = client.get("/api/nonexistent-endpoint")
+    assert missing_api.status_code == 404
+
