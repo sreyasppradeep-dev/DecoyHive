@@ -1,6 +1,7 @@
 import type {
   AnalyzerSettings,
   GeneratorStatus,
+  LifecycleStatus,
   LogEntry,
   NetworkInterfaceInfo,
   NetworkSnapshot,
@@ -12,9 +13,11 @@ import type {
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const apiKey = typeof window !== 'undefined' ? window.localStorage.getItem('decoyhive_api_key') : null;
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      ...(apiKey ? { 'X-API-Key': apiKey } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -89,6 +92,18 @@ export const api = {
         body: JSON.stringify({ profile_id: profileId, write_file: true }),
       },
     ),
+  generateDocker: (profileId = 'config') =>
+    request<{
+      message: string;
+      profile_id: string;
+      distro: string;
+      base_image: string;
+      dockerfile_preview: string;
+      docker_compose_preview: string;
+    }>('/generate/docker', {
+      method: 'POST',
+      body: JSON.stringify({ profile_id: profileId, write_file: true }),
+    }),
   generateIds: (iface: string) =>
     request<{
       message: string;
@@ -99,5 +114,26 @@ export const api = {
     }>('/generate/ids', {
       method: 'POST',
       body: JSON.stringify({ interface: iface }),
+    }),
+
+  getLifecycleStatus: () => request<LifecycleStatus>('/lifecycle/status'),
+  deployDecoy: (mode: 'auto' | 'docker' | 'vagrant' = 'auto', profileId = 'config', withIds = false, iface?: string) =>
+    request<{ message: string; decoy: { mode: string; executed: boolean } }>('/lifecycle/deploy', {
+      method: 'POST',
+      body: JSON.stringify({ mode, profile_id: profileId, execute: true, with_ids: withIds, interface: iface ?? null }),
+    }),
+  stopDecoy: (mode: 'all' | 'docker' | 'vagrant' = 'all', withIds = false) =>
+    request<{ message: string; stopped: string[] }>('/lifecycle/stop', {
+      method: 'POST',
+      body: JSON.stringify({ mode, with_ids: withIds }),
+    }),
+  startIds: (iface?: string) =>
+    request<{ message: string; interface: string; ip_address: string }>('/lifecycle/ids/start', {
+      method: 'POST',
+      body: JSON.stringify({ interface: iface ?? null, execute: true }),
+    }),
+  stopIds: () =>
+    request<{ message: string; stopped: boolean }>('/lifecycle/ids/stop', {
+      method: 'POST',
     }),
 };
