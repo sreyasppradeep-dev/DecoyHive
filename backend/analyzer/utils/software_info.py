@@ -68,28 +68,54 @@ def run_command(command):
 
 
 def get_network_info():
-    """Collect network configuration information."""
-    if os_name == "Linux":
+    """Collect network configuration information across Linux, macOS, and Windows."""
+    system = platform.system()
+    if system == "Linux":
         return {
-            "ip_address": run_command(["hostname", "-I"]),
-            "routing_table": run_command(["netstat", "-r"]),
+            "ip_address": run_command(["hostname", "-I"]) or run_command(["ip", "-4", "-br", "addr"]),
+            "routing_table": run_command(["netstat", "-r"]) or run_command(["ip", "route"]),
             "dns_servers": run_command(["cat", "/etc/resolv.conf"]),
             "firewall_rules": run_command(["iptables", "-L"]),
         }
-    elif os_name == "Windows":
-        return {}
+    if system == "Darwin":
+        return {
+            "ip_address": run_command(["ipconfig", "getifaddr", "en0"]),
+            "routing_table": run_command(["netstat", "-rn"]),
+            "dns_servers": run_command(["scutil", "--dns"]),
+            "firewall_rules": run_command(["pfctl", "-sr"]),
+        }
+    if system == "Windows":
+        return {
+            "ip_address": run_command(["ipconfig"]),
+            "routing_table": run_command(["route", "print"]),
+            "dns_servers": run_command(["ipconfig", "/displaydns"]),
+            "firewall_rules": run_command(["netsh", "advfirewall", "show", "allprofiles"]),
+        }
+    return {}
 
 
 def get_user_info():
-    """Collect user and permission information."""
-    if os_name == "Linux":
+    """Collect user and permission information across Linux, macOS, and Windows."""
+    system = platform.system()
+    if system == "Linux":
         return {
             "users": run_command(["cat", "/etc/passwd"]),
             "groups": run_command(["cat", "/etc/group"]),
             "sudoers": run_command(["cat", "/etc/sudoers"]),
         }
-    elif os_name == "Windows":
-        return {}
+    if system == "Darwin":
+        return {
+            "users": run_command(["dscl", ".", "list", "/Users"]),
+            "groups": run_command(["dscl", ".", "list", "/Groups"]),
+            "sudoers": run_command(["cat", "/etc/sudoers"]),
+        }
+    if system == "Windows":
+        return {
+            "users": run_command(["net", "user"]),
+            "groups": run_command(["net", "localgroup"]),
+            "sudoers": "",
+        }
+    return {}
 
 
 def get_environment_variables():
@@ -128,26 +154,40 @@ def get_environment_variables():
 
 def get_cron_jobs():
     """Collect cron jobs and scheduled tasks."""
-    if os_name == "Linux":
+    system = platform.system()
+    if system in ("Linux", "Darwin"):
         try:
             return {"cron_jobs": run_command(["crontab", "-l"])}
         except Exception as e:
             logger.error(f"Error collecting cron jobs: {e}")
             return {"cron_jobs": []}
-    elif os_name == "Windows":
-        return
+    if system == "Windows":
+        return {"cron_jobs": run_command(["schtasks", "/query", "/fo", "LIST"])}
+    return {"cron_jobs": []}
 
 
 def get_log_files():
     """Collect system logs."""
-    if os_name == "Linux":
+    system = platform.system()
+    if system == "Linux":
         return {
             "syslog": run_command(["cat", "/var/log/syslog"]),
             "auth_log": run_command(["cat", "/var/log/auth.log"]),
             "application_logs": run_command(["ls", "/var/log"]),
         }
-    elif os_name == "Windows":
-        return {}
+    if system == "Darwin":
+        return {
+            "syslog": run_command(["cat", "/var/log/system.log"]),
+            "auth_log": "",
+            "application_logs": run_command(["ls", "/var/log"]),
+        }
+    if system == "Windows":
+        return {
+            "syslog": run_command(["wevtutil", "el"]),
+            "auth_log": "",
+            "application_logs": "",
+        }
+    return {}
 
 
 def get_installed_software_linux():
@@ -184,8 +224,11 @@ def get_installed_software():
 
         if system == "Windows":
             logger.info("Detecting Windows software...")
-            return "Windows detection not implemented in this version."
-        elif system == "Linux":
+            return {"windows": run_command(["winget", "list"]).splitlines()}
+        if system == "Darwin":
+            logger.info("Detecting macOS software...")
+            return {"macos": run_command(["brew", "list"]).splitlines()}
+        if system == "Linux":
             return get_installed_software_linux()
         else:
             logger.warning("Unsupported OS")

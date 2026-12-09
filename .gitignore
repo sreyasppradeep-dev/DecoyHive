@@ -32,4 +32,5 @@ logs/
 .ropeproject
 ids_config/
 snort_config/
+docker_honeypot/
 settings.json
