@@ -1,56 +1,58 @@
-import os
-import subprocess
-import netifaces
+"""Snort IDS configuration generator and runner for DecoyHive."""
+
+from __future__ import annotations
+
 import json
-# Function to get available network interfaces
-def get_network_interfaces():
-    return netifaces.interfaces()
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
 
-# Function to get IP address of the chosen interface
-def get_ip_address(interface):
-    try:
-        return netifaces.ifaddresses(interface)[netifaces.AF_INET][0]['addr']
-    except (KeyError, IndexError):
-        return None
+import psutil
 
-# Ask the user for the network interface
-available_interfaces = get_network_interfaces()
-print("Available network interfaces:", ", ".join(available_interfaces))
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-# read default_interface from config.json
-with open('./config.json', 'r') as f:
-    config = json.load(f)
-interface = config.get('default_interface', None)
+from backend.telemetry import (  # noqa: E402
+    DEFAULT_IDS_LOG,
+    IDS_GENERATIONS_TOTAL,
+    get_logger,
+    start_span,
+)
+
+GENERATOR_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG_DIR = GENERATOR_DIR / "snort_config"
+logger = get_logger("decoyhive.ids", log_file=DEFAULT_IDS_LOG)
 
 
-if interface is None:
-    while True:
-        interface = input("Enter the network interface to monitor (e.g., eth0, wlan0, lo): ").strip()
-        if interface in available_interfaces:
-            ip_address = get_ip_address(interface)
-            if ip_address:
-                break
-            else:
-                print(f"Error: No IPv4 address found for {interface}. Try another one.")
-        else:
-            print("Invalid interface. Please select from the available ones.")
-else:
-    ip_address  = get_ip_address(interface)
-print(f"Monitoring interface: {interface} (IP: {ip_address})")
+def get_network_interfaces() -> list[str]:
+    """Return available network interface names."""
+    return list(psutil.net_if_addrs().keys())
 
-# Configuration directory
-CONFIG_DIR = "./snort_config"
-SNORT_RULES_PATH = f"{CONFIG_DIR}/local.rules"
-SNORT_CONFIG_PATH = f"{CONFIG_DIR}/snort.conf"
-SNORT_CLASSIFICATION_PATH = f"{CONFIG_DIR}/classification.config"
-SNORT_LOGS_PATH = f"{CONFIG_DIR}/logs"
 
-# Create configuration directory
-os.makedirs(CONFIG_DIR, exist_ok=True)
-os.makedirs(SNORT_LOGS_PATH, exist_ok=True)
+def get_ip_address(interface: str) -> str | None:
+    """Return the first IPv4 address for a given network interface."""
+    for addr in psutil.net_if_addrs().get(interface, []):
+        if addr.family == socket.AF_INET:
+            return addr.address
+    return None
 
-# Snort Rules for Suspicious Traffic Only
-snort_rules = f"""
+
+def list_interfaces_with_ips() -> list[dict[str, Any]]:
+    """Return all network interfaces with their IPv4 addresses."""
+    interfaces = []
+    for iface in get_network_interfaces():
+        ip = get_ip_address(iface)
+        interfaces.append({"name": iface, "ipv4": ip, "has_ipv4": ip is not None})
+    return interfaces
+
+
+def build_snort_rules(ip_address: str) -> str:
+    """Generate Snort detection rules for scans, DoS, spoofing, and brute force."""
+    return f"""
 # Nmap Scan Detection (Require More Attempts)
 alert tcp {ip_address} any -> any any (msg:"Nmap SYN Scan detected"; flags:S,12; threshold:type threshold, track by_src, count 10, seconds 20; sid:1000001;)
 alert tcp {ip_address} any -> any any (msg:"Nmap FIN Scan detected"; flags:F; threshold:type threshold, track by_src, count 10, seconds 20; sid:1000002;)
@@ -89,54 +91,137 @@ alert tcp any any -> {ip_address} 3389 (msg:"Possible RDP Brute Force Attack"; f
 
 # MySQL Brute Force Detection (Require More Attempts)
 alert tcp any any -> {ip_address} 3306 (msg:"Possible MySQL Brute Force Attack"; content:"Access denied for user"; threshold:type threshold, track by_src, count 10, seconds 60; sid:2000005;)
+""".strip() + "\n"
 
-"""
 
-with open(SNORT_RULES_PATH, "w") as f:
-    f.write(snort_rules)
+def build_snort_conf() -> str:
+    return "include classification.config\ninclude local.rules\n"
 
-# Snort Configuration File (Minimal required setup)
-snort_conf = f"""
-include classification.config
-include local.rules
-"""
-with open(SNORT_CONFIG_PATH, "w") as f:
-    f.write(snort_conf)
 
-# Snort Classification Config
-classification_config = """
-config classification: attempted-recon,Attempted Information Leak,2
-config classification: attempted-dos,Attempted Denial of Service,2
-config classification: successful-dos,Denial of Service,1
-config classification: attempted-user,Attempted User Privilege Gain,1
-config classification: spoof-detected,Spoofing Attempt Detected,1
-"""
-with open(SNORT_CLASSIFICATION_PATH, "w") as f:
-    f.write(classification_config)
+def build_classification_config() -> str:
+    return (
+        "config classification: attempted-recon,Attempted Information Leak,2\n"
+        "config classification: attempted-dos,Attempted Denial of Service,2\n"
+        "config classification: successful-dos,Denial of Service,1\n"
+        "config classification: attempted-user,Attempted User Privilege Gain,1\n"
+        "config classification: spoof-detected,Spoofing Attempt Detected,1\n"
+    )
 
-# Docker Compose File for Snort
-docker_compose_content = f"""
-version: "3.8"
 
-services:
-    snort:
+def build_snort_compose(
+    interface: str,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    compose_dir: Path = GENERATOR_DIR,
+) -> str:
+    try:
+        rel_dir = Path(os.path.relpath(config_dir, compose_dir))
+    except ValueError:
+        rel_dir = config_dir
+    prefix = f"./{rel_dir}" if not str(rel_dir).startswith((".", "/")) else str(rel_dir)
+    rules_path = f"{prefix}/local.rules"
+    conf_path = f"{prefix}/snort.conf"
+    classification_path = f"{prefix}/classification.config"
+    logs_path = f"{prefix}/logs"
+    return f"""services:
+  snort:
     image: frapsoft/snort
     container_name: snort
     restart: unless-stopped
     network_mode: "host"
     volumes:
-        - {SNORT_RULES_PATH}:/etc/snort/local.rules
-        - {SNORT_CONFIG_PATH}:/etc/snort/snort.conf
-        - {SNORT_CLASSIFICATION_PATH}:/etc/snort/classification.config
-        - {SNORT_LOGS_PATH}:/var/log/snort
+      - {rules_path}:/etc/snort/local.rules
+      - {conf_path}:/etc/snort/snort.conf
+      - {classification_path}:/etc/snort/classification.config
+      - {logs_path}:/var/log/snort
     command: ["-A", "fast", "-q", "-c", "/etc/snort/snort.conf", "-i", "{interface}"]
 """
 
-with open("docker-compose.yml", "w") as f:
-    f.write(docker_compose_content)
 
-# Start Docker container
-print(f"Starting Snort IDS system on interface {interface} (IP: {ip_address})...")
-subprocess.run(["docker", "compose", "up"], check=True)
+def generate_ids_files(
+    interface: str,
+    output_dir: Path = DEFAULT_CONFIG_DIR,
+    compose_path: Path = GENERATOR_DIR / "docker-compose.yml",
+) -> dict[str, Any]:
+    """Generate Snort configuration files and docker-compose.yml for an interface."""
+    ip_address = get_ip_address(interface)
+    if not ip_address:
+        raise ValueError(f"No IPv4 address found for interface '{interface}'")
 
-print("Snort IDS is now running.")
+    with start_span("generator.ids", {"interface": interface, "ip_address": ip_address}):
+        logs_dir = output_dir / "logs"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir.mkdir(parents=True, exist_ok=True)
+
+        rules_content = build_snort_rules(ip_address)
+        conf_content = build_snort_conf()
+        classification_content = build_classification_config()
+        compose_content = build_snort_compose(interface, output_dir, compose_path.parent)
+
+        rules_file = output_dir / "local.rules"
+        conf_file = output_dir / "snort.conf"
+        classification_file = output_dir / "classification.config"
+
+        rules_file.write_text(rules_content, encoding="utf-8")
+        conf_file.write_text(conf_content, encoding="utf-8")
+        classification_file.write_text(classification_content, encoding="utf-8")
+        compose_path.write_text(compose_content, encoding="utf-8")
+
+        IDS_GENERATIONS_TOTAL.inc()
+        logger.info(
+            f"Generated Snort IDS configuration for {interface} ({ip_address})",
+            extra={
+                "extra_fields": {
+                    "event": "ids_config_generated",
+                    "interface": interface,
+                    "ip_address": ip_address,
+                }
+            },
+        )
+        return {
+            "interface": interface,
+            "ip_address": ip_address,
+            "config_dir": str(output_dir),
+            "files": {
+                "local_rules": str(rules_file),
+                "snort_conf": str(conf_file),
+                "classification_config": str(classification_file),
+                "docker_compose": str(compose_path),
+            },
+            "local_rules_preview": rules_content,
+            "docker_compose_preview": compose_content,
+        }
+
+
+def _select_interface_interactive() -> str:
+    available_interfaces = get_network_interfaces()
+    print("Available network interfaces:", ", ".join(available_interfaces))
+    config_file = Path("./config.json")
+    interface = None
+    if config_file.exists():
+        with config_file.open("r", encoding="utf-8") as f:
+            interface = json.load(f).get("default_interface")
+
+    if interface is None:
+        while True:
+            interface = input(
+                "Enter the network interface to monitor (e.g., eth0, wlan0, lo): "
+            ).strip()
+            if interface in available_interfaces and get_ip_address(interface):
+                break
+            print("Invalid interface or missing IPv4 address. Please try again.")
+    return interface
+
+
+if __name__ == "__main__":
+    import shutil
+
+    selected_iface = _select_interface_interactive()
+    result = generate_ids_files(selected_iface)
+    print(f"Starting Snort IDS system on interface {selected_iface} (IP: {result['ip_address']})...")
+    compose_cmd = (
+        ["docker-compose"]
+        if shutil.which("docker-compose")
+        else ["docker", "compose"]
+    )
+    subprocess.run([*compose_cmd, "-f", result["files"]["docker_compose"], "up", "-d"], check=True)
+    print("Snort IDS is now running.")

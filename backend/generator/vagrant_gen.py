@@ -1,10 +1,17 @@
+"""Vagrantfile generator for DecoyHive Linux/Windows honeypot VMs."""
+
+from __future__ import annotations
+
 import json
 import sys
+from pathlib import Path
 
-def generate_vagrantfile(config_json):
+GENERATOR_DIR = Path(__file__).resolve().parent
 
+
+def generate_vagrantfile(config_json: str) -> str:
     box_name_map = {
-        "arch": "archlinux/archlinux",
+        "arch": "generic/arch",
         "ubuntu": "ubuntu/focal64",
         "debian": "debian/bullseye64",
         "centos": "centos/7",
@@ -14,22 +21,23 @@ def generate_vagrantfile(config_json):
         "gentoo": "gentoo/gentoo",
         "oracle": "oraclelinux/7",
         "freebsd": "freebsd/FreeBSD-12.1-RELEASE",
-        "windows 10":"gusztavvargadr/windows-10",
-        "windows 11":"gusztavvargadr/windows-11"
+        "windows 10": "gusztavvargadr/windows-10",
+        "windows 11": "gusztavvargadr/windows-11",
     }
 
     config = json.loads(config_json)
-    os_type = config["os"].get("detected_distro", "generic").lower()
-    box_name = box_name_map.get(os_type, "generic/ubuntu")  # Fallback
+    os_type = config.get("os", {}).get("detected_distro", "generic").lower()
+    box_name = box_name_map.get(os_type, "generic/ubuntu")
 
-    spoofed_cpu_cores = config["hardware"]["cpu"].get("cores", 4)
-    spoofed_memory_gb = float(config["hardware"]["memory"].get("total", "4.0 GB").split()[0])
+    hardware = config.get("hardware", {})
+    spoofed_cpu_cores = int(hardware.get("cpu", {}).get("cores", 4))
+    raw_mem = str(hardware.get("memory", {}).get("total", "4.0 GB")).split()[0]
+    spoofed_memory_gb = float(raw_mem)
 
     actual_cpu_cores = min(2, spoofed_cpu_cores)
-    actual_memory_mb = min(1024, int(spoofed_memory_gb * 1024))  # Max 1GB allocation
+    actual_memory_mb = min(1024, int(spoofed_memory_gb * 1024))
 
-    vagrantfile_content = f'''
-Vagrant.configure("2") do |config|
+    return f'''Vagrant.configure("2") do |config|
     config.vm.box = "{box_name}"
 
     # Shared network with the host
@@ -52,17 +60,11 @@ Vagrant.configure("2") do |config|
 end
 '''
 
-    return vagrantfile_content
 
 if __name__ == "__main__":
-    print("""Provide path to the configuration file eg. python3 vagrant_gen.py /path/to/config.json""")
+    print("Provide path to the configuration file eg. python3 vagrant_gen.py /path/to/config.json")
     config_file_path = sys.argv[1]
-    print(config_file_path)
-
-    with open(config_file_path, 'r') as file:
-        config_json = file.read()
-
+    config_json = Path(config_file_path).read_text(encoding="utf-8")
     contents = generate_vagrantfile(config_json)
-    with open("Vagrantfile", "w") as file:
-        file.write(contents)
+    (GENERATOR_DIR / "Vagrantfile").write_text(contents, encoding="utf-8")
     print("Vagrantfile generated successfully!")

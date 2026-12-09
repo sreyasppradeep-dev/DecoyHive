@@ -1,240 +1,306 @@
-import subprocess
-import re
-import time
-import os
-import signal
-import sys
+"""Snort alert parsing and traffic redirection helpers for DecoyHive."""
+
+from __future__ import annotations
+
 import json
-import netifaces
-# Snort alert log file path
-SNORT_LOG_PATH = "./snort_config/logs/alert"
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
 
-# Regex pattern to extract source → destination mapping
-LOG_REGEX = r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{1,5}\s*->\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{1,5}\b"
+import psutil
 
-active_rules = {}
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-# Function to fetch honeypot IP dynamically from Vagrant
-def get_honeypot_ip():
-    print("[INFO] Fetching honeypot IP from Vagrant...")
+from backend.telemetry import (  # noqa: E402
+    ACTIVE_REDIRECTS,
+    DEFAULT_IDS_LOG,
+    TRAFFIC_REDIRECTS_TOTAL,
+    get_logger,
+    start_span,
+    sync_snort_metrics,
+)
 
+GENERATOR_DIR = Path(__file__).resolve().parent
+SNORT_LOG_PATH = GENERATOR_DIR / "snort_config" / "logs" / "alert"
+
+# Regex patterns to parse Snort fast-alert lines and IP pairs
+LOG_REGEX = r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):?(\d{1,5})?\s*->\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):?(\d{1,5})?\b"
+SNORT_FAST_REGEX = re.compile(
+    r"^(?P<timestamp>\S+)?\s*\[\*\*\]\s*(?:\[\d+:(?P<sid>\d+):\d+\]\s*)?(?P<signature>[^\[\n]+?)\s*\[\*\*\]"
+)
+
+logger = get_logger("decoyhive.switcher", log_file=DEFAULT_IDS_LOG)
+active_rules: dict[str, list[list[str]]] = {}
+
+
+def get_honeypot_ip() -> str | None:
+    """Fetch honeypot IP dynamically from Vagrant."""
+    logger.info("Fetching honeypot IP from Vagrant")
     try:
-        result = subprocess.run(["vagrant", "ssh", "-c", "ip a | grep eth1 | grep inet"],
-                                capture_output=True, text=True)
-        print("[DEBUG] Vagrant SSH Output:\n", result.stdout)
-
+        result = subprocess.run(
+            ["vagrant", "ssh", "-c", "ip a | grep eth1 | grep inet"],
+            capture_output=True,
+            text=True,
+            cwd=str(GENERATOR_DIR),
+        )
         match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/", result.stdout)
         if match:
             honeypot_ip = match.group(1)
-            print(f"[INFO] Honeypot IP detected: {honeypot_ip}")
+            logger.info(
+                f"Honeypot IP detected: {honeypot_ip}",
+                extra={"extra_fields": {"event": "honeypot_ip_detected", "honeypot_ip": honeypot_ip}},
+            )
             return honeypot_ip
-        else:
-            print("[ERROR] Failed to extract honeypot IP from Vagrant output.")
-            return None
+        logger.error("Failed to extract honeypot IP from Vagrant output")
+        return None
     except Exception as e:
-        print(f"[ERROR] Exception while fetching honeypot IP: {e}")
+        logger.error(f"Exception while fetching honeypot IP: {e}")
         return None
 
 
+def get_network_interfaces() -> list[str]:
+    return list(psutil.net_if_addrs().keys())
 
 
-def get_network_interfaces():
-    return netifaces.interfaces()
-
-# Function to get IP address of the chosen interface
-def get_ip_address(interface):
-    try:
-        return netifaces.ifaddresses(interface)[netifaces.AF_INET][0]['addr']
-    except (KeyError, IndexError):
-        return None
-
-def get_host_ip():
-    # Ask the user for the network interface
-    available_interfaces = get_network_interfaces()
-    print("Available network interfaces:", ", ".join(available_interfaces))
-
-    # read default_interface from config.json
-    with open('./config.json', 'r') as f:
-        config = json.load(f)
-    interface = config.get('default_interface', None)
+def get_ip_address(interface: str) -> str | None:
+    for addr in psutil.net_if_addrs().get(interface, []):
+        if addr.family == socket.AF_INET:
+            return addr.address
+    return None
 
 
-    if interface is None:
-        while True:
-            interface = input("Enter the network interface to monitor (e.g., eth0, wlan0, lo): ").strip()
-            if interface in available_interfaces:
-                ip_address = get_ip_address(interface)
-                if ip_address:
-                    break
-                else:
-                    print(f"Error: No IPv4 address found for {interface}. Try another one.")
-            else:
-                print("Invalid interface. Please select from the available ones.")
-    else:
-        ip_address  = get_ip_address(interface)
+def parse_snort_alerts(
+    alert_log_path: Path | str = SNORT_LOG_PATH,
+    host_ip: str | None = None,
+) -> list[dict[str, Any]]:
+    """Parse Snort fast alert file into structured alert entries."""
+    path = Path(alert_log_path)
+    if not path.exists():
+        return []
 
-    print(f"Monitoring interface: {interface} (IP: {ip_address})")
-    return ip_address
+    alerts: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            ip_match = re.search(LOG_REGEX, line)
+            if not ip_match:
+                continue
 
-def redirect_traffic(attacker_ip, honeypot_ip, cooldown=60):
-    print(f"[INFO] Temporarily dropping traffic from {attacker_ip}...")
+            source_ip, source_port, dest_ip, dest_port = ip_match.groups()
+            if host_ip and source_ip == host_ip:
+                continue
 
-    try:
-        # Drop all packets from the attacker temporarily
-        drop_command = ["sudo", "iptables", "-A", "INPUT", "-s", attacker_ip, "-j", "DROP"]
-        subprocess.run(drop_command, check=True)
+            fast_match = SNORT_FAST_REGEX.search(line)
+            alerts.append(
+                {
+                    "line": line_no,
+                    "timestamp": fast_match.group("timestamp") if fast_match else None,
+                    "sid": fast_match.group("sid") if fast_match else None,
+                    "signature": fast_match.group("signature").strip() if fast_match else "Snort Alert",
+                    "source_ip": source_ip,
+                    "source_port": int(source_port) if source_port else None,
+                    "dest_ip": dest_ip,
+                    "dest_port": int(dest_port) if dest_port else None,
+                    "raw": line,
+                }
+            )
 
-        print(f"[INFO] Traffic from {attacker_ip} is temporarily dropped. Waiting before redirection...")
-        time.sleep(5)  # Wait before redirection
-
-        # Remove the drop rule before redirection
-        subprocess.run(["sudo", "iptables", "-D", "INPUT", "-s", attacker_ip, "-j", "DROP"], check=True)
-
-        # Redirect all incoming traffic from the attacker to the honeypot
-        subprocess.run(["sudo", "iptables", "-t", "nat", "-A", "PREROUTING", "-s", attacker_ip, "-j", "DNAT", "--to-destination", honeypot_ip], check=True)
-
-        # Allow forwarding from attacker to honeypot
-        subprocess.run(["sudo", "iptables", "-A", "FORWARD", "-s", attacker_ip, "-d", honeypot_ip, "-j", "ACCEPT"], check=True)
-
-        # Enable SNAT (Source NAT) so honeypot's responses go back correctly
-        subprocess.run(["sudo", "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", honeypot_ip, "-j", "MASQUERADE"], check=True)
-
-
-        print(f"[SUCCESS] Traffic from {attacker_ip} is now redirected to the honeypot.")
-
-        # Store rules for cleanup
-        #active_rules[attacker_ip] = [nat_command, forward_command]
-
-        # Schedule removal after cooldown
-        #time.sleep(cooldown)
-        #remove_redirection(attacker_ip)
-
-    except subprocess.CalledProcessError as e:
-        print(f"[ERROR] iptables command failed: {e}")
-
-# Function to parse Snort alerts and extract attacker IPs
-def extract_attacker_ips(host_ip):
-    attacker_ips = set()
-
-    if not os.path.exists(SNORT_LOG_PATH):
-        print(f"[WARNING] Snort log file {SNORT_LOG_PATH} not found!")
-        return attacker_ips
-
-    print(f"[INFO] Reading Snort alerts from {SNORT_LOG_PATH}...")
-
-    try:
-        with open(SNORT_LOG_PATH, "r") as f:
-            lines = f.readlines()
-
-        for line in lines:
-            match = re.search(LOG_REGEX, line)
-            if match:
-                source_ip = match.group(1)
-                dest_ip = match.group(2)
-
-                # Ignore traffic from host machine
-                if source_ip == host_ip:
-                    print(f"[INFO] Ignoring traffic from host machine: {source_ip}")
-                    continue
-
-                print(f"[ALERT] Attacker Detected: {source_ip} → {dest_ip}")
-                attacker_ips.add(source_ip)
-
-        return attacker_ips
-
-    except Exception as e:
-        print(f"[ERROR] Exception while reading Snort logs: {e}")
-        return set()
+    sync_snort_metrics(alerts, active_redirect_count=len(active_rules))
+    return alerts
 
 
-def rule_exists(rule):
+def extract_attacker_ips(
+    host_ip: str,
+    alert_log_path: Path | str = SNORT_LOG_PATH,
+) -> set[str]:
+    """Extract unique attacker source IPs from Snort alert logs."""
+    alerts = parse_snort_alerts(alert_log_path=alert_log_path, host_ip=host_ip)
+    return {alert["source_ip"] for alert in alerts}
+
+
+def redirect_traffic(attacker_ip: str, honeypot_ip: str, cooldown: int = 60) -> None:
+    """Temporarily drop and then DNAT attacker traffic to the honeypot."""
+    with start_span(
+        "switcher.redirect_traffic",
+        {"attacker_ip": attacker_ip, "honeypot_ip": honeypot_ip},
+    ):
+        logger.info(
+            f"Temporarily dropping traffic from {attacker_ip}",
+            extra={"extra_fields": {"event": "redirect_drop", "src_ip": attacker_ip}},
+        )
+        try:
+            subprocess.run(
+                ["sudo", "iptables", "-A", "INPUT", "-s", attacker_ip, "-j", "DROP"],
+                check=True,
+            )
+            TRAFFIC_REDIRECTS_TOTAL.labels(action="drop").inc()
+            time.sleep(5)
+
+            subprocess.run(
+                ["sudo", "iptables", "-D", "INPUT", "-s", attacker_ip, "-j", "DROP"],
+                check=True,
+            )
+            nat_rule = [
+                "-t",
+                "nat",
+                "-A",
+                "PREROUTING",
+                "-s",
+                attacker_ip,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                honeypot_ip,
+            ]
+            forward_rule = [
+                "-A",
+                "FORWARD",
+                "-s",
+                attacker_ip,
+                "-d",
+                honeypot_ip,
+                "-j",
+                "ACCEPT",
+            ]
+            subprocess.run(["sudo", "iptables"] + nat_rule, check=True)
+            subprocess.run(["sudo", "iptables"] + forward_rule, check=True)
+            subprocess.run(
+                [
+                    "sudo",
+                    "iptables",
+                    "-t",
+                    "nat",
+                    "-A",
+                    "POSTROUTING",
+                    "-s",
+                    honeypot_ip,
+                    "-j",
+                    "MASQUERADE",
+                ],
+                check=True,
+            )
+
+            active_rules[attacker_ip] = [nat_rule, forward_rule]
+            ACTIVE_REDIRECTS.set(len(active_rules))
+            TRAFFIC_REDIRECTS_TOTAL.labels(action="dnat").inc()
+            logger.info(
+                f"Traffic from {attacker_ip} redirected to honeypot {honeypot_ip}",
+                extra={
+                    "extra_fields": {
+                        "event": "redirect_applied",
+                        "src_ip": attacker_ip,
+                        "honeypot_ip": honeypot_ip,
+                    }
+                },
+            )
+        except subprocess.CalledProcessError as e:
+            TRAFFIC_REDIRECTS_TOTAL.labels(action="error").inc()
+            logger.error(f"iptables command failed: {e}")
+
+
+def rule_exists(rule: list[str]) -> bool:
     """Check if an iptables rule exists before deleting."""
     try:
-        result = subprocess.run(["sudo", "iptables", "-C"] + rule, capture_output=True, text=True)
-        return result.returncode == 0  # If return code is 0, rule exists
+        result = subprocess.run(
+            ["sudo", "iptables", "-C"] + rule, capture_output=True, text=True
+        )
+        return result.returncode == 0
     except subprocess.CalledProcessError:
         return False
 
-def remove_redirection(attacker_ip):
-    if attacker_ip in active_rules:
-        print(f"[INFO] Removing redirection for {attacker_ip}...")
 
-        try:
-            delete_nat_command = ["-t", "nat", "-D", "PREROUTING", "-s", attacker_ip, "-j", "DNAT", "--to-destination", honeypot_ip]
-            delete_forward_command = ["-D", "FORWARD", "-s", attacker_ip, "-d", honeypot_ip, "-j", "ACCEPT"]
-            delete_drop_command = ["-D", "INPUT", "-s", attacker_ip, "-j", "DROP"]
-            # Check and remove NAT rule
-            if rule_exists(delete_nat_command):
-                subprocess.run(["sudo", "iptables"] + delete_nat_command, check=True)
-                print(f"[INFO] NAT rule for {attacker_ip} removed.")
-
-            # Check and remove FORWARD rule
-            if rule_exists(delete_forward_command):
-                subprocess.run(["sudo", "iptables"] + delete_forward_command, check=True)
-                print(f"[INFO] FORWARD rule for {attacker_ip} removed.")
-
-            # Check and remove DROP rule
-            if rule_exists(delete_drop_command):
-                subprocess.run(["sudo", "iptables"] + delete_drop_command, check=True)
-                print(f"[INFO] DROP rule for {attacker_ip} removed.")
-
-            # Remove from active tracking
-            del active_rules[attacker_ip]
-
-        except subprocess.CalledProcessError as e:
-            print(f"[ERROR] Failed to remove iptables rule for {attacker_ip}: {e}")
-
-
-def cleanup_and_exit(signal_received=None, frame=None):
-    print("\n[INFO] Cleaning up iptables rules before exiting...")
-
-    for attacker_ip in list(active_rules.keys()):
-        remove_redirection(attacker_ip)
-
-    # Flush all NAT, forwarding, and input rules
+def remove_redirection(attacker_ip: str, honeypot_ip: str) -> None:
+    if attacker_ip not in active_rules:
+        return
+    logger.info(f"Removing redirection for {attacker_ip}")
     try:
-        subprocess.run(["sudo", "iptables", "-F", "FORWARD"], check=True)
-        subprocess.run(["sudo", "iptables", "-t", "nat", "-F", "PREROUTING"], check=True)
-        subprocess.run(["sudo", "iptables", "-t", "nat", "-F", "POSTROUTING"], check=True)
-        subprocess.run(["sudo", "iptables", "-F", "INPUT"], check=True)  # Clear any lingering DROP rules
+        delete_nat_command = [
+            "-t",
+            "nat",
+            "-D",
+            "PREROUTING",
+            "-s",
+            attacker_ip,
+            "-j",
+            "DNAT",
+            "--to-destination",
+            honeypot_ip,
+        ]
+        delete_forward_command = [
+            "-D",
+            "FORWARD",
+            "-s",
+            attacker_ip,
+            "-d",
+            honeypot_ip,
+            "-j",
+            "ACCEPT",
+        ]
+        delete_drop_command = ["-D", "INPUT", "-s", attacker_ip, "-j", "DROP"]
 
-        print("[INFO] Flushed all forwarding, NAT, and input rules.")
+        for cmd in (delete_nat_command, delete_forward_command, delete_drop_command):
+            if rule_exists(cmd):
+                subprocess.run(["sudo", "iptables"] + cmd, check=True)
 
+        del active_rules[attacker_ip]
+        ACTIVE_REDIRECTS.set(len(active_rules))
+        TRAFFIC_REDIRECTS_TOTAL.labels(action="remove").inc()
     except subprocess.CalledProcessError as e:
-        print(f"[ERROR] Failed to flush iptables rules: {e}")
-
-    print("[INFO] Cleanup complete. Exiting.")
-    sys.exit(0)
+        logger.error(f"Failed to remove iptables rule for {attacker_ip}: {e}")
 
 
-# Main loop
+def _get_host_ip_interactive() -> str | None:
+    available_interfaces = get_network_interfaces()
+    print("Available network interfaces:", ", ".join(available_interfaces))
+    config_path = Path("./config.json")
+    interface = None
+    if config_path.exists():
+        with config_path.open("r", encoding="utf-8") as f:
+            interface = json.load(f).get("default_interface")
+
+    if interface is None:
+        while True:
+            interface = input(
+                "Enter the network interface to monitor (e.g., eth0, wlan0, lo): "
+            ).strip()
+            if interface in available_interfaces and get_ip_address(interface):
+                break
+            print("Invalid interface or missing IPv4 address. Try again.")
+    return get_ip_address(interface)
+
+
 if __name__ == "__main__":
-    print("[INFO] Starting traffic redirection script...")
-
-    # Handle graceful exit
-    signal.signal(signal.SIGINT, cleanup_and_exit)
-    signal.signal(signal.SIGTERM, cleanup_and_exit)
-
-    honeypot_ip = get_honeypot_ip()
-    if not honeypot_ip:
+    honeypot_ip_addr = get_honeypot_ip()
+    if not honeypot_ip_addr:
         print("[FATAL] Could not retrieve honeypot IP. Exiting.")
-        exit(1)
+        sys.exit(1)
 
-    host_ip = get_host_ip()
-    if not host_ip:
+    host_ip_addr = _get_host_ip_interactive()
+    if not host_ip_addr:
         print("[FATAL] Could not determine host machine IP. Exiting.")
-        exit(1)
+        sys.exit(1)
 
-    print(f"[INFO] Honeypot IP is {honeypot_ip}. Monitoring Snort alerts...")
+    def _cleanup(signal_received=None, frame=None):
+        for ip in list(active_rules.keys()):
+            remove_redirection(ip, honeypot_ip_addr)
+        sys.exit(0)
 
-    seen_ips = set()
+    signal.signal(signal.SIGINT, _cleanup)
+    signal.signal(signal.SIGTERM, _cleanup)
 
+    seen_ips: set[str] = set()
     while True:
-        attacker_ips = extract_attacker_ips(host_ip)
-
-        for ip in attacker_ips:
+        for ip in extract_attacker_ips(host_ip_addr):
             if ip not in seen_ips:
                 seen_ips.add(ip)
-                redirect_traffic(ip, honeypot_ip)
-
-        time.sleep(1)  # Check logs every 10 seconds
+                redirect_traffic(ip, honeypot_ip_addr)
+        time.sleep(1)
