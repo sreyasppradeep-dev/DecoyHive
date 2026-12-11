@@ -33,4 +33,5 @@ logs/
 ids_config/
 snort_config/
 docker_honeypot/
+.docs/
 settings.json
